@@ -1,0 +1,9 @@
+[Unit]
+Description=Recover Vinyl and OwnTone Playback
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl stop vinyl-stream.service
+ExecStart=/usr/bin/systemctl restart owntone.service
+ExecStart=/usr/bin/systemctl start vinyl-stream.service
+TimeoutStartSec=240

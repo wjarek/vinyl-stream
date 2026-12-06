@@ -1,0 +1,34 @@
+Vinyl to HomePods Streamer v1.1.1
+Date: 2026-12-06
+Release: Reliability update
+
+Audio:
+- 24-bit / 48 kHz optical capture
+- SoX high-quality resampling to 44.1 kHz
+- 16-bit output with dithering
+- AirPlay 2 via OwnTone 29.4
+- Automatic selection of both HomePods
+
+Reliability improvements:
+- 5-second audio capture watchdog
+- 5-second FIFO opening and writing timeouts
+- Non-blocking FIFO with partial write handling
+- OwnTone playback health monitoring
+- Automatic OwnTone and capture service recovery
+- 120-second recovery cooldown
+- Periodic health logging every 5 minutes
+
+Verified:
+- Normal playback
+- Simulated capture freeze and recovery
+- Simulated playback failure and recovery
+- Automatic OwnTone restart
+- No recent capture buffer overruns
+
+Pending:
+- Verify periodic health reports
+- Overnight reliability test
+- Independent FIFO opening timeout test
+- Independent recovery cooldown test
+
+ALSA buffer optimization deferred.

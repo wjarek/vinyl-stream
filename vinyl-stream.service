@@ -1,0 +1,15 @@
+[Unit]
+Description=Intelligent Vinyl to HomePods Streamer
+After=owntone.service sound.target
+Requires=owntone.service
+
+[Service]
+Type=simple
+User=jarek
+SupplementaryGroups=audio
+ExecStart=/usr/bin/python3 -u /usr/local/bin/vinyl-monitor.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
