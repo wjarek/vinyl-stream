@@ -8,9 +8,15 @@ import struct
 import select
 import errno
 import json
+import importlib
+import threading
 import urllib.request
 import subprocess
 from collections import deque
+from concurrent.futures import Future
+
+# Keep the existing installed helper filename and standalone entry point.
+HomePods = importlib.import_module("select-homepods").HomePods
 
 # Audio configuration
 RATE = 44100
@@ -24,6 +30,7 @@ STOP_DB = -75
 START_SECONDS = 0.5
 STOP_SECONDS = 60
 PREBUFFER_SECONDS = 2
+MAX_BUFFER_SECONDS = 10
 CAPTURE_TIMEOUT = 5
 HEALTH_INTERVAL = 300
 PLAYBACK_GRACE = 15
@@ -184,6 +191,124 @@ def write_audio_block(output, data):
             fifo_failure("FIFO reader disconnected")
 
 
+class AudioSessions:
+    """Pass PCM to a single output worker without waiting for I/O."""
+
+    def __init__(self):
+        self.condition = threading.Condition()
+        self.blocks = deque(maxlen=int(MAX_BUFFER_SECONDS / BLOCK_SECONDS))
+        self.generation = 0
+        self.recording = False
+        self.closed = False
+        self.dropped = 0
+        self.mode = "monitoring"
+        self.playback_state = "idle"
+
+    def start(self, prebuffer):
+        with self.condition:
+            self.generation += 1
+            self.recording = True
+            self.blocks.extend(prebuffer)
+            self.condition.notify()
+
+    def append(self, data, level):
+        with self.condition:
+            if len(self.blocks) == self.blocks.maxlen:
+                self.dropped += 1
+            self.blocks.append((data, level))
+            self.condition.notify()
+
+    def stop(self):
+        with self.condition:
+            self.recording = False
+            self.blocks.clear()
+            self.dropped = 0
+            self.condition.notify()
+
+    def close(self):
+        with self.condition:
+            self.closed = True
+            self.condition.notify()
+
+    def active(self, generation):
+        with self.condition:
+            return self.recording and not self.closed and self.generation == generation
+
+    def next_session(self):
+        with self.condition:
+            self.condition.wait_for(lambda: self.recording or self.closed)
+            return None if self.closed else self.generation
+
+    def next_block(self, generation):
+        with self.condition:
+            self.condition.wait_for(lambda: self.blocks or not self.active(generation))
+            if not self.active(generation):
+                return None
+            block = self.blocks.popleft()
+            dropped = self.dropped
+            self.dropped = 0
+
+        if dropped:
+            log(f"Audio buffer overflow: dropped {dropped} oldest blocks")
+        return block
+
+
+def stream_session(sessions, generation, output):
+    sessions.mode = "streaming"
+    sessions.playback_state = "starting"
+    next_check = time.monotonic() + PLAYBACK_GRACE
+    playback_failures = 0
+    log("Streaming to HomePods")
+
+    while (block := sessions.next_block(generation)) is not None:
+        data, level = block
+        write_audio_block(output, data)
+
+        now = time.monotonic()
+        if now >= next_check:
+            next_check = now + PLAYBACK_CHECK_INTERVAL
+            healthy, state = playback_healthy()
+            sessions.playback_state = state
+
+            if healthy or level < STOP_DB:
+                playback_failures = 0
+            else:
+                playback_failures += 1
+                log(f"Playback health failure {playback_failures}: {state}")
+                if playback_failures >= PLAYBACK_FAILURE_LIMIT:
+                    request_recovery()
+
+
+def run_output(sessions, homepods):
+    while (generation := sessions.next_session()) is not None:
+        sessions.mode = "connecting"
+        if homepods.connect(lambda: sessions.active(generation)):
+            if sessions.active(generation):
+                with open_audio_fifo() as output:
+                    stream_session(sessions, generation, output)
+
+        # Only this worker touches output selection and the FIFO. Even if the
+        # next record has started, finish this disconnect before its connect.
+        sessions.mode = "disconnecting"
+        sessions.playback_state = "idle"
+        try:
+            homepods.disconnect()
+            log("HomePods disconnected")
+        except Exception as exc:
+            log(f"HomePod disconnect failed: {exc}")
+        sessions.mode = "monitoring"
+
+
+def output_worker(sessions, result):
+    try:
+        run_output(sessions, HomePods())
+    except BaseException as exc:
+        # Propagate SystemExit(42) on the main thread for systemd recovery.
+        result.set_exception(exc)
+    else:
+        result.set_result(None)
+
+
 def monitor():
     capture = subprocess.Popen([
         "/usr/bin/arecord",
@@ -212,115 +337,71 @@ def monitor():
         maxlen=int(PREBUFFER_SECONDS / BLOCK_SECONDS)
     )
 
+    sessions = AudioSessions()
+    output_result = Future()
+    threading.Thread(target=output_worker, args=(sessions, output_result), daemon=True).start()
+
     started_at = time.monotonic()
     next_health = started_at + HEALTH_INTERVAL
     processed_blocks = 0
-    playback_state = "idle"
     interval_peak = -200.0
-    output = None
     loud_blocks = 0
     silent_blocks = 0
+    recording = False
 
     log("Monitoring turntable audio")
 
     try:
         while True:
-            data = read_audio_block(converter.stdout)
+            if output_result.done():
+                output_result.result()
 
+            data = read_audio_block(converter.stdout)
             if len(data) != BLOCK_SIZE:
                 raise RuntimeError("Audio capture interrupted")
 
             level = rms_db(data)
             processed_blocks += 1
             interval_peak = max(interval_peak, level)
-
             now = time.monotonic()
 
             if now >= next_health:
-                mode = "streaming" if output is not None else "monitoring"
                 uptime = (now - started_at) / 3600
-                state = playback_state if output is not None else "idle"
-
                 log(
-                    f"Health: mode={mode}, "
+                    f"Health: mode={sessions.mode}, "
                     f"level={level:.1f} dBFS, "
                     f"max_rms={interval_peak:.1f} dBFS, "
-                    f"playback={state}, "
+                    f"playback={sessions.playback_state}, "
                     f"blocks={processed_blocks}, "
                     f"uptime={uptime:.2f}h"
                 )
-
                 interval_peak = -200.0
                 next_health = now + HEALTH_INTERVAL
 
-            if output is None:
-                prebuffer.append(data)
-
-                if level >= START_DB:
-                    loud_blocks += 1
-                else:
+            if recording:
+                silent_blocks = silent_blocks + 1 if level < STOP_DB else 0
+                if silent_blocks >= STOP_SECONDS / BLOCK_SECONDS:
+                    sessions.stop()
+                    recording = False
                     loud_blocks = 0
-
+                    log("Silence detected - stopping stream")
+                else:
+                    sessions.append(data, level)
+            else:
+                prebuffer.append((data, level))
+                loud_blocks = loud_blocks + 1 if level >= START_DB else 0
                 if loud_blocks >= START_SECONDS / BLOCK_SECONDS:
                     log(f"Record detected: {level:.1f} dBFS")
-
-                    subprocess.run([
-                        "/usr/bin/python3",
-                        "/usr/local/bin/select-homepods.py"
-                    ], check=True, timeout=30)
-
-                    output = open_audio_fifo()
-
-                    for block in prebuffer:
-                        write_audio_block(output, block)
-
+                    sessions.start(prebuffer)
                     prebuffer.clear()
                     silent_blocks = 0
-                    playback_state = "starting"
-                    next_check = time.monotonic() + PLAYBACK_GRACE
-                    playback_failures = 0
-                    log("Streaming to HomePods")
-
-            else:
-                write_audio_block(output, data)
-
-                now = time.monotonic()
-
-                if now >= next_check:
-                    next_check = now + PLAYBACK_CHECK_INTERVAL
-                    healthy, state = playback_healthy()
-                    playback_state = state
-
-                    if healthy:
-                        playback_failures = 0
-                    elif level >= STOP_DB:
-                        playback_failures += 1
-                        log(f"Playback health failure {playback_failures}: {state}")
-
-                        if playback_failures >= PLAYBACK_FAILURE_LIMIT:
-                            request_recovery()
-                    else:
-                        playback_failures = 0
-
-                if level < STOP_DB:
-                    silent_blocks += 1
-                else:
-                    silent_blocks = 0
-
-                if silent_blocks >= STOP_SECONDS / BLOCK_SECONDS:
-                    output.close()
-                    output = None
-                    loud_blocks = 0
-                    silent_blocks = 0
-                    log("Silence detected - streaming stopped")
-                    log("Monitoring turntable audio")
+                    recording = True
 
     finally:
-        if output is not None:
-            output.close()
-
+        sessions.close()
         stop_process(converter)
         stop_process(capture)
+
 
 if __name__ == "__main__":
     monitor()
