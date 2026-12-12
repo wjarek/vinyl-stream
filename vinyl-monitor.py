@@ -1,22 +1,25 @@
 
 #!/usr/bin/env python3
 
+import argparse
 import os
 import math
 import time
 import struct
 import select
 import errno
-import json
+import stat
 import importlib
 import threading
-import urllib.request
 import subprocess
 from collections import deque
 from concurrent.futures import Future
 
+from vinyl_config import DEFAULT_CONFIG, load_config
+
 # Keep the existing installed helper filename and standalone entry point.
-HomePods = importlib.import_module("select-homepods").HomePods
+own_tone = importlib.import_module("select-homepods")
+HomePods = own_tone.HomePods
 
 # Audio configuration
 RATE = 44100
@@ -25,8 +28,6 @@ BLOCK_SECONDS = 0.1
 BLOCK_SIZE = int(RATE * BLOCK_SECONDS) * CHANNELS * 2
 
 # Detection thresholds
-START_DB = -65
-STOP_DB = -75
 START_SECONDS = 0.5
 STOP_SECONDS = 60
 PREBUFFER_SECONDS = 2
@@ -37,10 +38,8 @@ PLAYBACK_GRACE = 15
 PLAYBACK_CHECK_INTERVAL = 5
 PLAYBACK_FAILURE_LIMIT = 3
 RECOVERY_COOLDOWN = 120
-RECOVERY_MARKER = "/tmp/vinyl-last-recovery"
+RECOVERY_MARKER = "/run/vinyl-stream/last-recovery"
 
-
-FIFO = "/srv/music/Vinyl"
 
 def log(message):
     print(message, flush=True)
@@ -96,14 +95,9 @@ def stop_process(process):
 
 
 
-def playback_healthy():
+def playback_healthy(homepods):
     try:
-        with urllib.request.urlopen(
-            "http://127.0.0.1:3689/api/player",
-            timeout=1
-        ) as response:
-            player = json.load(response)
-
+        player = homepods.request("/player", deadline=time.monotonic() + 1)
         state = player.get("state")
         return state == "play", state
 
@@ -141,14 +135,17 @@ def fifo_failure(message):
     raise RuntimeError(message)
 
 
-def open_audio_fifo():
+def open_audio_fifo(path):
     deadline = time.monotonic() + FIFO_TIMEOUT
 
     while time.monotonic() < deadline:
         try:
             fd = os.open(
-                FIFO, os.O_WRONLY | os.O_NONBLOCK
+                path, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW
             )
+            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                os.close(fd)
+                raise RuntimeError(f"Not a named pipe: {path}")
             return os.fdopen(fd, "wb", buffering=0)
 
         except OSError as exc:
@@ -253,12 +250,12 @@ class AudioSessions:
         return block
 
 
-def stream_session(sessions, generation, output):
+def stream_session(sessions, generation, output, homepods, stop_db):
     sessions.mode = "streaming"
     sessions.playback_state = "starting"
     next_check = time.monotonic() + PLAYBACK_GRACE
     playback_failures = 0
-    log("Streaming to HomePods")
+    log("Streaming to AirPlay outputs")
 
     while (block := sessions.next_block(generation)) is not None:
         data, level = block
@@ -267,10 +264,10 @@ def stream_session(sessions, generation, output):
         now = time.monotonic()
         if now >= next_check:
             next_check = now + PLAYBACK_CHECK_INTERVAL
-            healthy, state = playback_healthy()
+            healthy, state = playback_healthy(homepods)
             sessions.playback_state = state
 
-            if healthy or level < STOP_DB:
+            if healthy or level < stop_db:
                 playback_failures = 0
             else:
                 playback_failures += 1
@@ -279,13 +276,13 @@ def stream_session(sessions, generation, output):
                     request_recovery()
 
 
-def run_output(sessions, homepods):
+def run_output(sessions, homepods, config):
     while (generation := sessions.next_session()) is not None:
         sessions.mode = "connecting"
         if homepods.connect(lambda: sessions.active(generation)):
             if sessions.active(generation):
-                with open_audio_fifo() as output:
-                    stream_session(sessions, generation, output)
+                with open_audio_fifo(config.fifo_path) as output:
+                    stream_session(sessions, generation, output, homepods, config.stop_db)
 
         # Only this worker touches output selection and the FIFO. Even if the
         # next record has started, finish this disconnect before its connect.
@@ -293,15 +290,15 @@ def run_output(sessions, homepods):
         sessions.playback_state = "idle"
         try:
             homepods.disconnect()
-            log("HomePods disconnected")
+            log("AirPlay outputs disconnected")
         except Exception as exc:
-            log(f"HomePod disconnect failed: {exc}")
+            log(f"AirPlay output disconnect failed: {exc}")
         sessions.mode = "monitoring"
 
 
-def output_worker(sessions, result):
+def output_worker(sessions, result, config):
     try:
-        run_output(sessions, HomePods())
+        run_output(sessions, HomePods(config), config)
     except BaseException as exc:
         # Propagate SystemExit(42) on the main thread for systemd recovery.
         result.set_exception(exc)
@@ -309,10 +306,10 @@ def output_worker(sessions, result):
         result.set_result(None)
 
 
-def monitor():
+def monitor(config):
     capture = subprocess.Popen([
         "/usr/bin/arecord",
-        "-D", "plughw:0,0",
+        "-D", config.capture_device,
         "-f", "S24_3LE",
         "-r", "48000",
         "-c", "2",
@@ -339,7 +336,7 @@ def monitor():
 
     sessions = AudioSessions()
     output_result = Future()
-    threading.Thread(target=output_worker, args=(sessions, output_result), daemon=True).start()
+    threading.Thread(target=output_worker, args=(sessions, output_result, config), daemon=True).start()
 
     started_at = time.monotonic()
     next_health = started_at + HEALTH_INTERVAL
@@ -379,7 +376,7 @@ def monitor():
                 next_health = now + HEALTH_INTERVAL
 
             if recording:
-                silent_blocks = silent_blocks + 1 if level < STOP_DB else 0
+                silent_blocks = silent_blocks + 1 if level < config.stop_db else 0
                 if silent_blocks >= STOP_SECONDS / BLOCK_SECONDS:
                     sessions.stop()
                     recording = False
@@ -389,7 +386,7 @@ def monitor():
                     sessions.append(data, level)
             else:
                 prebuffer.append((data, level))
-                loud_blocks = loud_blocks + 1 if level >= START_DB else 0
+                loud_blocks = loud_blocks + 1 if level >= config.start_db else 0
                 if loud_blocks >= START_SECONDS / BLOCK_SECONDS:
                     log(f"Record detected: {level:.1f} dBFS")
                     sessions.start(prebuffer)
@@ -404,4 +401,6 @@ def monitor():
 
 
 if __name__ == "__main__":
-    monitor()
+    parser = argparse.ArgumentParser(description="Stream turntable audio through OwnTone")
+    parser.add_argument("--config", default=DEFAULT_CONFIG)
+    monitor(load_config(parser.parse_args().config))

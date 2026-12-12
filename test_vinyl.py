@@ -1,18 +1,26 @@
 import importlib
+import json
+import tempfile
 import threading
 import unittest
 from concurrent.futures import Future
+from pathlib import Path
 from unittest.mock import Mock, patch
+
+from vinyl_config import Config
 
 monitor = importlib.import_module("vinyl-monitor")
 helper = importlib.import_module("select-homepods")
+
+CONFIG = Config("listener", "audio", "plughw:CARD=example,DEV=0", "/srv/music/Test Vinyl",
+                "http://127.0.0.1:8765/api", ("101", "102"))
 
 
 class OwnTone:
     """Model OwnTone 29.4's selected and idle master-volume behavior."""
 
     def __init__(self, volumes=(42, 0), selected=()):
-        self.volumes = dict(zip(helper.HOMEPODS, volumes))
+        self.volumes = dict(zip(CONFIG.output_ids, volumes))
         self.selected = set(selected)
         self.master_override = None
         self.requests = []
@@ -23,7 +31,9 @@ class OwnTone:
     def sleep(self, seconds):
         self.now += seconds
 
-    def api(self, path, body=None, *, deadline):
+    def api(self, base, path, body=None, *, deadline):
+        if base != CONFIG.owntone_api:
+            raise AssertionError(f"Unexpected API base: {base}")
         if self.now >= deadline:
             raise TimeoutError
         self.requests.append((self.now, path, body))
@@ -55,21 +65,21 @@ class HomePodTests(unittest.TestCase):
         with patch.object(helper, "api", side_effect=server.api), \
              patch.object(helper.time, "monotonic", side_effect=lambda: server.now), \
              patch.object(helper.time, "sleep", side_effect=server.sleep):
-            return operation(helper.HomePods())
+            return operation(helper.HomePods(CONFIG))
 
     def test_fresh_selection_and_restore_absolute_volume_and_mute(self):
-        server = OwnTone(selected=helper.HOMEPODS)
+        server = OwnTone(selected=CONFIG.output_ids)
         server.selection_cap = 10
         self.assertTrue(self.exercise(server, lambda pods: pods.connect(lambda: True)))
         changes = [(at, body["outputs"]) for at, path, body in server.requests
                    if path == "/outputs/set"]
-        self.assertEqual(changes, [(0, []), (3, helper.HOMEPODS)])
+        self.assertEqual(changes, [(0, []), (3, CONFIG.output_ids)])
         self.assertEqual(tuple(server.volumes.values()), (42, 0))
 
     def test_idle_master_change_scales_balance_including_mute(self):
         for master, expected in [(20, (20, 10)), (0, (0, 0))]:
             with self.subTest(master=master):
-                server = OwnTone((40, 20), selected=helper.HOMEPODS)
+                server = OwnTone((40, 20), selected=CONFIG.output_ids)
 
                 def restart(pods):
                     pods.disconnect()
@@ -80,11 +90,11 @@ class HomePodTests(unittest.TestCase):
                 self.assertEqual(tuple(server.volumes.values()), expected)
 
     def test_idle_individual_change_takes_effect(self):
-        server = OwnTone(selected=helper.HOMEPODS)
+        server = OwnTone(selected=CONFIG.output_ids)
 
         def restart(pods):
             pods.disconnect()
-            server.volumes[helper.HOMEPODS[1]] = 18
+            server.volumes[CONFIG.output_ids[1]] = 18
             return pods.connect(lambda: True)
 
         self.assertTrue(self.exercise(server, restart))
@@ -156,7 +166,7 @@ class AudioSessionTests(unittest.TestCase):
              patch.object(monitor, "open_audio_fifo"), \
              patch.object(monitor, "write_audio_block", side_effect=write), \
              patch.object(monitor, "log"):
-            worker = threading.Thread(target=monitor.output_worker, args=(sessions, errors))
+            worker = threading.Thread(target=monitor.output_worker, args=(sessions, errors, CONFIG))
             worker.start()
             try:
                 sessions.start([(b"first", -40)])
@@ -180,7 +190,7 @@ class AudioSessionTests(unittest.TestCase):
         result = Future()
         with patch.object(monitor, "HomePods"), \
              patch.object(monitor, "open_audio_fifo", side_effect=SystemExit(42)):
-            monitor.output_worker(sessions, result)
+            monitor.output_worker(sessions, result, CONFIG)
         with self.assertRaises(SystemExit) as raised:
             result.result()
         self.assertEqual(raised.exception.code, 42)
@@ -195,17 +205,50 @@ class AudioSessionTests(unittest.TestCase):
 
         with patch.object(monitor, "AudioSessions", return_value=sessions), \
              patch.object(monitor.threading, "Thread"), \
-             patch.object(monitor.subprocess, "Popen", return_value=capture), \
+             patch.object(monitor.subprocess, "Popen", return_value=capture) as popen, \
              patch.object(monitor, "stop_process") as cleanup, \
              patch.object(monitor, "read_audio_block", side_effect=samples), \
              patch.object(monitor, "rms_db", side_effect=levels), \
              patch.object(monitor, "log"):
             with self.assertRaisesRegex(TimeoutError, "Audio capture timeout"):
-                monitor.monitor()
+                monitor.monitor(CONFIG)
         transitions = [call[0] for call in sessions.method_calls if call[0] != "append"]
         self.assertEqual(transitions, ["start", "stop", "start", "close"])
         self.assertEqual(sessions.append.call_count, 1199)
         self.assertEqual(cleanup.call_count, 2)
+        capture_args = popen.call_args_list[0].args[0]
+        self.assertEqual(capture_args[capture_args.index("-D") + 1], CONFIG.capture_device)
+
+    def test_open_rejects_non_fifo_without_changing_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ordinary-file"
+            path.write_bytes(b"existing contents")
+            with self.assertRaisesRegex(RuntimeError, "Not a named pipe"):
+                monitor.open_audio_fifo(path)
+            self.assertEqual(path.read_bytes(), b"existing contents")
+
+
+class ConfigTests(unittest.TestCase):
+    def test_config_validates_and_normalizes_all_installation_settings(self):
+        for changes in (
+            {},
+            {"output_ids": []},
+            {"output_ids": ["101", "101"]},
+            {"output_ids": [101]},
+            {"service_user": "root"},
+            {"fifo_group": "audio\nUser=root"},
+            {"fifo_path": "relative"},
+            {"owntone_api": "http://example.com:3689/api"},
+            {"start_db": -80},
+        ):
+            with self.subTest(changes=changes), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "config.json"
+                path.write_text(json.dumps({**vars(CONFIG), **changes}))
+                if changes:
+                    with self.assertRaises(ValueError):
+                        Config.load(path)
+                else:
+                    self.assertEqual(Config.load(path), CONFIG)
 
 
 if __name__ == "__main__":

@@ -1,22 +1,23 @@
 #!/usr/bin/env python3
 
+import argparse
 import json
 import time
 import urllib.request
 
-BASE = "http://localhost:3689/api"
-HOMEPODS = ("258099971807693", "165209775532052")
+from vinyl_config import DEFAULT_CONFIG, load_config
+
 API_TIMEOUT = 5
 CONNECT_TIMEOUT = 30
 DISCONNECT_SETTLE = 3
 
 
-def api(path, body=None, *, deadline):
+def api(base, path, body=None, *, deadline):
     timeout = min(API_TIMEOUT, deadline - time.monotonic())
     if timeout <= 0:
         raise TimeoutError("OwnTone request deadline exceeded")
 
-    request = BASE + path
+    request = base + path
     if body is not None:
         request = urllib.request.Request(
             request, data=json.dumps(body).encode(),
@@ -31,26 +32,31 @@ def api(path, body=None, *, deadline):
 
 
 class HomePods:
-    def __init__(self):
+    def __init__(self, config):
+        self.base = config.owntone_api
+        self.output_ids = config.output_ids
         self.ready_at = 0
+
+    def request(self, path, body=None, *, deadline):
+        return api(self.base, path, body, deadline=deadline)
 
     def outputs(self, deadline):
         return {
             str(output["id"]): output
-            for output in api("/outputs", deadline=deadline)["outputs"]
+            for output in self.request("/outputs", deadline=deadline)["outputs"]
         }
 
     def disconnect(self, deadline=None):
         if deadline is None:
             deadline = time.monotonic() + API_TIMEOUT
         try:
-            api("/outputs/set", {"outputs": []}, deadline=deadline)
+            self.request("/outputs/set", {"outputs": []}, deadline=deadline)
         finally:
             # A request can time out after OwnTone received it.
             self.ready_at = time.monotonic() + DISCONNECT_SETTLE
 
     def select(self, deadline):
-        api("/outputs/set", {"outputs": HOMEPODS}, deadline=deadline)
+        self.request("/outputs/set", {"outputs": self.output_ids}, deadline=deadline)
 
     def connect(self, active):
         deadline = time.monotonic() + CONNECT_TIMEOUT
@@ -66,8 +72,8 @@ class HomePods:
                         break
 
                 outputs = self.outputs(deadline)
-                if not all(pod in outputs for pod in HOMEPODS):
-                    raise RuntimeError("Waiting for both HomePods")
+                if not all(pod in outputs for pod in self.output_ids):
+                    raise RuntimeError("Waiting for configured outputs")
 
                 if any(output["selected"] for output in outputs.values()):
                     self.disconnect(deadline)
@@ -83,9 +89,9 @@ class HomePods:
                 selected = self.outputs(deadline)
                 for pod, volume in volumes.items():
                     if not selected[pod]["selected"]:
-                        raise RuntimeError(f"HomePod {pod} failed to select")
+                        raise RuntimeError(f"Output {pod} failed to select")
                     if selected[pod]["volume"] != volume:
-                        api(f"/outputs/{pod}", {"volume": volume}, deadline=deadline)
+                        self.request(f"/outputs/{pod}", {"volume": volume}, deadline=deadline)
                 return active()
             except Exception as exc:
                 last_error = exc
@@ -93,15 +99,15 @@ class HomePods:
                     time.sleep(min(1, max(0, deadline - time.monotonic())))
 
         if active():
-            raise TimeoutError(f"HomePod connection timed out: {last_error}")
+            raise TimeoutError(f"AirPlay output connection timed out: {last_error}")
         return False
 
     def target_volumes(self, outputs, deadline):
-        volumes = {pod: outputs[pod]["volume"] for pod in HOMEPODS}
+        volumes = {pod: outputs[pod]["volume"] for pod in self.output_ids}
         if not any(output["selected"] for output in outputs.values()):
             # OwnTone keeps each disconnected device's absolute volume. A
             # master PUT with no outputs selected changes only the master.
-            master = api("/player", deadline=deadline)["volume"]
+            master = self.request("/player", deadline=deadline)["volume"]
             idle_default = max(output["volume"] for output in outputs.values())
             if master != idle_default:
                 peak = max(volumes.values())
@@ -113,17 +119,20 @@ class HomePods:
 
 
 def main():
-    homepods = HomePods()
+    parser = argparse.ArgumentParser(description="Select the configured OwnTone outputs")
+    parser.add_argument("--config", default=DEFAULT_CONFIG)
+    config = load_config(parser.parse_args().config)
+    homepods = HomePods(config)
     while True:
         try:
             outputs = homepods.outputs(time.monotonic() + API_TIMEOUT)
-            if all(pod in outputs for pod in HOMEPODS):
+            if all(pod in outputs for pod in config.output_ids):
                 homepods.select(time.monotonic() + API_TIMEOUT)
-                print("Both HomePods selected successfully")
+                print("Configured AirPlay outputs selected")
                 return
         except Exception as error:
             print(error, flush=True)
-        print("Waiting for HomePods...", flush=True)
+        print("Waiting for configured AirPlay outputs...", flush=True)
         time.sleep(5)
 
 

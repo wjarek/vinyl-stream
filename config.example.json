@@ -1,0 +1,10 @@
+{
+  "service_user": "pi",
+  "fifo_group": "audio",
+  "capture_device": "plughw:0,0",
+  "fifo_path": "/srv/music/Vinyl",
+  "owntone_api": "http://127.0.0.1:3689/api",
+  "output_ids": [],
+  "start_db": -65,
+  "stop_db": -75
+}
