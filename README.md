@@ -4,6 +4,18 @@ Play records through HomePods from a Raspberry Pi. The monitor listens to an ALS
 
 [From Vinyl to AirPlay: A Report from an AI](https://jarekwilkiewicz.com/blog/2026/12/vinyl-to-airplay/) covers the hardware build, troubleshooting, and how the audio pipeline works.
 
+## Tested hardware
+
+The reference build uses a turntable, a WiiM Pro Plus, a HiFiBerry Digi+ I/O on a Raspberry Pi 4, and two HomePods. The WiiM digitizes the turntable signal and sends it over optical S/PDIF to the Pi.
+
+![Hardware signal path from the turntable through the WiiM Pro Plus and HiFiBerry-equipped Raspberry Pi to the HomePods](https://jarekwilkiewicz.com/blog/images/vinyl-to-airplay/hardware.svg)
+
+## Audio pipeline
+
+`arecord` captures 24-bit stereo PCM at 48 kHz. SoX converts it to 16-bit stereo PCM at 44.1 kHz. When the Python monitor detects music, it writes the audio to a named pipe in OwnTone’s library. OwnTone reads the pipe and streams to the configured AirPlay outputs.
+
+![Audio pipeline from ALSA capture through SoX, the Python monitor, the FIFO, and OwnTone to AirPlay](https://jarekwilkiewicz.com/blog/images/vinyl-to-airplay/software.svg)
+
 ## Before installing
 
 - Use a Linux host with systemd, Python 3.9 or newer, ALSA capture, SoX, and a locally running `owntone.service`. On Raspberry Pi OS, install the capture tools with `sudo apt install alsa-utils sox python3 curl`. See the [OwnTone installation docs](https://owntone.github.io/owntone-server/) for OwnTone.
